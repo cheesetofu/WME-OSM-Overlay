@@ -1,0 +1,334 @@
+// ==UserScript==
+// @name         WME OSM Overlay
+// @namespace    https://github.com/cheesetofu/WME-OSM-Overlay
+// @version      0.1.1
+// @description  Show the OpenStreetMap standard map as a comparison layer in the Waze Map Editor. For reference only: OSM data must not be copied into Waze.
+// @author       Ketchup
+// @license      MIT
+// @match        https://www.waze.com/editor*
+// @match        https://www.waze.com/*/editor*
+// @match        https://beta.waze.com/editor*
+// @match        https://beta.waze.com/*/editor*
+// @exclude      https://www.waze.com/user/editor*
+// @grant        none
+// @run-at       document-end
+// ==/UserScript==
+
+/*
+ * Tiles: https://tile.openstreetmap.org/{z}/{x}/{y}.png (OSMF Tile Usage Policy)
+ *   - attribution "© OpenStreetMap contributors" is shown on the map while the
+ *     layer is on
+ *   - every tile request sends a Referer (strict-origin-when-cross-origin), as
+ *     the policy requires, even if the page itself is set to send none
+ *   - no prefetching, no cache-busting headers; tiles load only for what's on
+ *     screen
+ *
+ * Map data © OpenStreetMap contributors, Open Database Licence (ODbL).
+ * ODbL and the Waze map licence are incompatible: this layer is for comparing,
+ * not for copying roads, names or places into Waze.
+ *
+ * Adapted from WME NLSC Overlay (MIT, © 2026 Waze Community Taiwan).
+ */
+
+(function () {
+  "use strict";
+
+  const SCRIPT_ID = "wme-osm-overlay";
+  const SCRIPT_NAME = "WME OSM Overlay";
+  const SCRIPT_VERSION = "0.1.1";
+  const STORAGE_KEY = SCRIPT_ID + ":state";
+  const LAYER_NAME = "OpenStreetMap";
+  const TILE_URL = "https://tile.openstreetmap.org/${z}/${x}/${y}.png";
+  const MAX_Z = 19; // OSM standard tiles go to z19; deeper map zooms upscale z19
+  const DEFAULT_OPACITY = 0.5;
+
+  if (window.top !== window.self) return;
+
+  // ---------------------------------------------------------------------------
+  // State
+  // ---------------------------------------------------------------------------
+
+  function loadState() {
+    const s = { visible: false, opacity: DEFAULT_OPACITY, above: false };
+    try {
+      const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null") || {};
+      if (typeof raw.visible === "boolean") s.visible = raw.visible;
+      if (typeof raw.opacity === "number" && raw.opacity >= 0 && raw.opacity <= 1) s.opacity = raw.opacity;
+      if (typeof raw.above === "boolean") s.above = raw.above;
+    } catch (e) {
+      /* corrupt state — use defaults */
+    }
+    return s;
+  }
+
+  function saveState(s) {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(s));
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Stacking
+  // Only ever moves this script's own layer, and only when it's out of place,
+  // so it can share the map with other overlay scripts (e.g. WME OneMap
+  // Overlay) without the two endlessly re-shuffling each other.
+  // ---------------------------------------------------------------------------
+
+  function isImagery(l, base) {
+    return !!l && (l === base || l.isBaseLayer === true || l.name === "satellite_imagery" || l.project === "earthengine-legacy");
+  }
+
+  /** Other tile overlays from userscripts: neither imagery nor WME editor layers. */
+  function isOtherOverlay(l, ours) {
+    return l !== ours && (l.wmeTileOverlay === true || /^OneMap\b/.test(l.name || ""));
+  }
+
+  function placeLayer(olMap, ours, above) {
+    const layers = olMap.layers;
+    const base = olMap.baseLayer;
+    const idx = layers.indexOf(ours);
+    if (idx < 0) return;
+    let lastImagery = -1;
+    let firstEditor = layers.length;
+    let lastEditor = -1;
+    layers.forEach((l, i) => {
+      if (l === ours || isOtherOverlay(l, ours)) return;
+      if (isImagery(l, base)) lastImagery = Math.max(lastImagery, i);
+      else {
+        firstEditor = Math.min(firstEditor, i);
+        lastEditor = Math.max(lastEditor, i);
+      }
+    });
+    if (above) {
+      if (idx > lastEditor) return;
+      olMap.setLayerIndex(ours, layers.length - 1);
+    } else {
+      if (idx > lastImagery && idx < firstEditor) return;
+      // Index just above the top imagery layer, allowing for our own removal.
+      olMap.setLayerIndex(ours, idx < lastImagery ? lastImagery : lastImagery + 1);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // UI
+  // ---------------------------------------------------------------------------
+
+  const CSS_TEXT = `
+.osm-panel { font-size: 13px; padding: 0 12px 12px; }
+.osm-panel h4 { margin: 8px 0 12px; font-size: 14px; font-weight: 600; }
+.osm-row { display: flex; align-items: center; gap: 10px; margin: 10px 0; }
+.osm-row > span { flex: 1; }
+.osm-toggle { position: relative; display: inline-block; width: 38px; height: 22px; flex-shrink: 0; cursor: pointer; }
+.osm-toggle input { opacity: 0; width: 0; height: 0; position: absolute; }
+.osm-toggle i { position: absolute; inset: 0; background: rgba(120,120,128,.32); border-radius: 22px; transition: background .2s; }
+.osm-toggle i::before { content: ""; position: absolute; width: 18px; height: 18px; left: 2px; top: 2px; background: #fff; border-radius: 50%; transition: transform .2s; box-shadow: 0 1px 3px rgba(0,0,0,.25); }
+.osm-toggle input:checked + i { background: #34c759; }
+.osm-toggle input:checked + i::before { transform: translateX(16px); }
+.osm-slider { flex: 1; }
+.osm-value { min-width: 38px; text-align: right; font-variant-numeric: tabular-nums; font-size: 12px; opacity: .75; }
+.osm-warn { margin: 4px 0 12px; padding: 8px 10px; border-radius: 8px; font-size: 12px; line-height: 1.4; background: rgba(255,149,0,.14); border: 1px solid rgba(255,149,0,.45); }
+.osm-note { font-size: 11px; opacity: .65; margin-top: 16px; line-height: 1.4; }
+.osm-note a { color: inherit; }
+#osm-attrib { position: absolute; left: 8px; bottom: 48px; z-index: 1000; font-size: 10px; padding: 2px 6px; border-radius: 4px; background: rgba(255,255,255,.75); color: #333; }
+#osm-attrib a { color: inherit; }
+`;
+
+  function el(tag, props, ...children) {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(props || {})) {
+      if (k === "class") e.className = v;
+      else if (k === "html") e.innerHTML = v; // only ever given fixed strings from this file
+      else if (k in e) e[k] = v;
+      else e.setAttribute(k, v);
+    }
+    for (const c of children) if (c != null) e.append(c);
+    return e;
+  }
+
+  function toggleSwitch(checked, onChange) {
+    const cb = el("input", { type: "checkbox", checked });
+    cb.addEventListener("change", () => onChange(cb.checked));
+    return { cb, node: el("label", { class: "osm-toggle" }, cb, el("i")) };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Main
+  // ---------------------------------------------------------------------------
+
+  async function main() {
+    await window.SDK_INITIALIZED;
+    const sdk = window.getWmeSdk({ scriptId: SCRIPT_ID, scriptName: SCRIPT_NAME });
+    const OL = window.OpenLayers || window.OL;
+    const olMap = window.W?.map?.getOLMap?.() ?? window.W?.map?.olMap;
+    if (!OL || !olMap) {
+      console.warn("[" + SCRIPT_ID + "] OpenLayers map unavailable");
+      return;
+    }
+
+    const style = document.createElement("style");
+    style.textContent = CSS_TEXT;
+    document.head.appendChild(style);
+
+    const state = loadState();
+
+    // --- Tile layer --------------------------------------------------------
+    const RES_Z0 = 156543.033928041;
+    const serverResolutions = [];
+    for (let z = 0; z <= MAX_Z; z++) serverResolutions.push(RES_Z0 / Math.pow(2, z));
+
+    const layer = new OL.Layer.XYZ(LAYER_NAME, TILE_URL, {
+      sphericalMercator: true,
+      isBaseLayer: false,
+      opacity: state.opacity,
+      visibility: state.visible,
+      serverResolutions,
+      // OL2's XYZ constructor defaults to z0–18 before it sees
+      // serverResolutions; without these the layer hides itself from z19 up.
+      alwaysInRange: true,
+      numZoomLevels: 24,
+      buffer: 0, // no off-screen prefetch (tile usage policy)
+      transitionEffect: "resize",
+      displayInLayerSwitcher: false,
+      tileOptions: {
+        eventListeners: {
+          // Runs before the tile's src is set. The policy requires a Referer;
+          // this guarantees one (the origin only) even if the page opts out.
+          beforeload: function () {
+            const img = this.getImage();
+            if (img) img.referrerPolicy = "strict-origin-when-cross-origin";
+          },
+        },
+      },
+    });
+    layer.wmeTileOverlay = true;
+    olMap.addLayer(layer);
+
+    // --- Stacking ----------------------------------------------------------
+    let busy = false;
+    let pending = false;
+    const doPlace = () => {
+      if (busy) return;
+      busy = true;
+      try {
+        placeLayer(olMap, layer, state.above);
+      } finally {
+        busy = false;
+      }
+    };
+    const schedulePlace = () => {
+      if (pending) return;
+      pending = true;
+      setTimeout(() => {
+        pending = false;
+        doPlace();
+      }, 50);
+    };
+    doPlace();
+    for (const ev of ["addlayer", "removelayer", "changelayer", "changebaselayer"]) {
+      try {
+        olMap.events.register(ev, null, schedulePlace);
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    const timer = setInterval(schedulePlace, 2000);
+    window.addEventListener("pagehide", () => clearInterval(timer));
+
+    // --- Attribution (required by the OSM tile usage policy) ---------------
+    const attrib = el("div", {
+      id: "osm-attrib",
+      html:
+        '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors',
+    });
+    const updateAttrib = () => {
+      if (state.visible && !attrib.isConnected) (olMap.div || document.body).append(attrib);
+      if (!state.visible && attrib.isConnected) attrib.remove();
+    };
+    updateAttrib();
+
+    // --- Visibility (sidebar + WME Layers menu, kept in sync) ----------------
+    let sidebarToggle = null;
+    let switcherOk = false;
+    const setVisible = (v) => {
+      if (state.visible === v) return;
+      state.visible = v;
+      layer.setVisibility(v);
+      saveState(state);
+      updateAttrib();
+      if (sidebarToggle) sidebarToggle.checked = v;
+      if (switcherOk) {
+        try {
+          sdk.LayerSwitcher.setLayerCheckboxChecked({ name: LAYER_NAME, isChecked: v });
+        } catch (e) {
+          /* ignore */
+        }
+      }
+    };
+
+    try {
+      sdk.LayerSwitcher.addLayerCheckbox({ name: LAYER_NAME, isChecked: state.visible });
+      switcherOk = true;
+    } catch (e) {
+      console.warn("[" + SCRIPT_ID + "] addLayerCheckbox failed", e);
+    }
+    sdk.Events.on({
+      eventName: "wme-layer-checkbox-toggled",
+      eventHandler: ({ name, checked }) => name === LAYER_NAME && setVisible(checked),
+    });
+
+    // --- Sidebar tab -------------------------------------------------------
+    const { tabLabel, tabPane } = await sdk.Sidebar.registerScriptTab();
+    tabLabel.textContent = "OSM";
+    tabLabel.title = SCRIPT_NAME;
+    tabPane.classList.add("osm-panel");
+    tabPane.append(el("h4", null, "OSM Overlay v" + SCRIPT_VERSION));
+    tabPane.append(
+      el(
+        "div",
+        { class: "osm-warn" },
+        "For comparison only. OpenStreetMap's licence (ODbL) doesn't allow its data to be copied into Waze. " +
+          "Use it to spot differences, then check them against WME's own imagery and Street View."
+      )
+    );
+
+    const vis = toggleSwitch(state.visible, setVisible);
+    sidebarToggle = vis.cb;
+    tabPane.append(el("div", { class: "osm-row" }, vis.node, el("span", null, "Show OpenStreetMap")));
+
+    const slider = el("input", { type: "range", min: 0, max: 100, step: 1, class: "osm-slider", value: Math.round(state.opacity * 100) });
+    const val = el("span", { class: "osm-value" }, slider.value + "%");
+    slider.addEventListener("input", () => {
+      val.textContent = slider.value + "%";
+      state.opacity = Number(slider.value) / 100;
+      layer.setOpacity(state.opacity);
+      saveState(state);
+    });
+    tabPane.append(el("div", { class: "osm-row" }, el("span", { style: "flex:0" }, "Opacity"), slider, val));
+
+    const above = toggleSwitch(state.above, (v) => {
+      state.above = v;
+      saveState(state);
+      doPlace();
+    });
+    tabPane.append(el("div", { class: "osm-row" }, above.node, el("span", null, "Draw above roads & places")));
+
+    tabPane.append(
+      el("div", {
+        class: "osm-note",
+        html:
+          'Map data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors, ODbL.<br>' +
+          'Something wrong on OSM? <a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noopener">Report or fix it there</a>.',
+      })
+    );
+
+    console.log("[" + SCRIPT_ID + "] ready");
+  }
+
+  (function waitForSdk(tries) {
+    if (window.SDK_INITIALIZED) return main().catch((e) => console.error("[" + SCRIPT_ID + "]", e));
+    if (tries > 200) return console.warn("[" + SCRIPT_ID + "] gave up waiting for WME SDK");
+    setTimeout(() => waitForSdk(tries + 1), 100);
+  })(0);
+})();
